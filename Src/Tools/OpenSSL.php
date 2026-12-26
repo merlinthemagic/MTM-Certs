@@ -7,7 +7,7 @@ namespace MTM\Certs\Tools;
 
 class OpenSSL
 {
-	public function getCSR($commonName, $orgName, $orgUnit, $country, $state, $local, $email)
+	public function getCSR($commonName, $orgName, $orgUnit, $country, $state, $local, $email, $keyType="rsa")
 	{
 		$pName		= "policy_strict";
 		$segs		= array();
@@ -15,7 +15,7 @@ class OpenSSL
 		$segs[]		= $this->getCaMinimal();
 		$segs[]		= $this->getCaDefault($pName);
 		$segs[]		= $this->getReq();
-		$segs[]		= $this->getReqX509();
+		$segs[]		= $this->getReqX509($keyType);
 		$segs[]		= $this->getReqDn($commonName, $orgName, $orgUnit, $country, $state, $local, $email);
 		
 		return $this->stitchSegments($segs);
@@ -42,7 +42,7 @@ class OpenSSL
 		
 		return $this->stitchSegments($segs);
 	}
-	public function getServer($altDns=array())
+	public function getServer($altDns=array(), $keyType="rsa")
 	{
 		$pName		= "policy_loose";
 		$segs		= array();
@@ -55,11 +55,11 @@ class OpenSSL
 			$altGrp		= "alt_names";
 			$segs[]		= $this->getAltNames($altGrp, $altDns);
 		}
-		$segs[]		= $this->getServerX509($altGrp);
+		$segs[]		= $this->getServerX509($altGrp, $keyType);
 		
 		return $this->stitchSegments($segs);
 	}
-	public function getClient($altDns=array())
+	public function getClient($altDns=array(), $keyType="rsa")
 	{
 		$pName		= "policy_loose";
 		$segs		= array();
@@ -72,11 +72,11 @@ class OpenSSL
 			$altGrp		= "alt_names";
 			$segs[]		= $this->getAltNames($altGrp, $altDns);
 		}
-		$segs[]		= $this->getClientX509($altGrp);
+		$segs[]		= $this->getClientX509($altGrp, $keyType);
 		
 		return $this->stitchSegments($segs);
 	}
-	public function getServerAndClient($altDns=array())
+	public function getServerAndClient($altDns=array(), $keyType="rsa")
 	{
 		$pName		= "policy_loose";
 		$segs		= array();
@@ -89,9 +89,86 @@ class OpenSSL
 			$altGrp		= "alt_names";
 			$segs[]		= $this->getAltNames($altGrp, $altDns);
 		}
-		$segs[]		= $this->getServerClientX509($altGrp);
+		$segs[]		= $this->getServerClientX509($altGrp, $keyType);
 		
 		return $this->stitchSegments($segs);
+	}
+	public function getHashAlgo($hashAlgo)
+	{
+		//SHA256 is the floor, MD5 / SHA1 / SHA224 are not accepted
+		//SHA3 signatures require OpenSSL 1.1.1+ and are not widely supported by TLS clients
+		$allowed	= array("sha256", "sha384", "sha512", "sha3-256", "sha3-384", "sha3-512");
+		if (is_string($hashAlgo) === false) {
+			throw new \Exception("Invalid hash algorithm", 5555);
+		}
+		$hashAlgo	= strtolower(trim($hashAlgo));
+		if (in_array($hashAlgo, $allowed, true) === false) {
+			throw new \Exception("Hash algorithm not allowed: " . $hashAlgo . ", use one of: " . implode(", ", $allowed), 5555);
+		} elseif (in_array($hashAlgo, array_map("strtolower", openssl_get_md_methods()), true) === false) {
+			throw new \Exception("Hash algorithm not supported by this OpenSSL build: " . $hashAlgo, 5555);
+		}
+		return $hashAlgo;
+	}
+	public function getErrors()
+	{
+		//drains the OpenSSL error queue, call before an operation to clear old errors and after to get the reason
+		$errs	= array();
+		while (($err = openssl_error_string()) !== false) {
+			$errs[]	= $err;
+		}
+		return implode("; ", array_unique($errs));
+	}
+	public function getKeyDetail($keyRes)
+	{
+		//input: public or private key as returned by the openssl_pkey_get_*() / openssl_csr_get_public_key() functions
+		$detail		= false;
+		if ($keyRes !== false && $keyRes !== null) {
+			$detail	= openssl_pkey_get_details($keyRes);
+		}
+		if (is_array($detail) === false) {
+			throw new \Exception("Failed to get key details, maybe invalid key or pass phrase", 5555);
+		}
+
+		$rObj			= new \stdClass();
+		$rObj->type		= null;
+		$rObj->bits		= null;
+		$rObj->curve	= null;
+
+		if (array_key_exists("bits", $detail) === true) {
+			$rObj->bits		= $detail["bits"];
+		}
+		if (array_key_exists("rsa", $detail) === true) {
+			$rObj->type		= "rsa";
+		} elseif (array_key_exists("ec", $detail) === true) {
+			$rObj->type		= "ec";
+			if (is_array($detail["ec"]) === true && array_key_exists("curve_name", $detail["ec"]) === true) {
+				$rObj->curve	= $detail["ec"]["curve_name"];
+			}
+		} else {
+			throw new \Exception("Key type not handled, only RSA and EC keys are supported", 5555);
+		}
+		return $rObj;
+	}
+	private function getKeyUsage($role, $keyType)
+	{
+		//RSA keys can transport session keys (keyEncipherment), EC keys cannot.
+		//EC keys sign (ECDSA) and, where encryption is needed, agree on a key (ECDH)
+		if ($keyType == "rsa") {
+			if ($role == "server") {
+				return "digitalSignature, keyEncipherment";
+			} elseif ($role == "client" || $role == "request") {
+				return "nonRepudiation, digitalSignature, keyEncipherment";
+			}
+		} elseif ($keyType == "ec") {
+			if ($role == "server") {
+				return "digitalSignature";
+			} elseif ($role == "client" || $role == "request") {
+				return "nonRepudiation, digitalSignature, keyAgreement";
+			}
+		} else {
+			throw new \Exception("Invalid key type: " . $keyType, 5555);
+		}
+		throw new \Exception("Invalid role: " . $role, 5555);
 	}
 	private function getCaMinimal()
 	{
@@ -169,11 +246,11 @@ class OpenSSL
 		
 		return $lines;
 	}
-	private function getReqX509()
+	private function getReqX509($keyType="rsa")
 	{
 		$lines[]	= "[ v3_req ]";
 		$lines[]	= "basicConstraints 				= CA:FALSE";
-		$lines[]	= "keyUsage 						= digitalSignature, nonRepudiation, keyEncipherment";
+		$lines[]	= "keyUsage 						= " . $this->getKeyUsage("request", $keyType);
 		
 		return $lines;
 	}
@@ -200,7 +277,7 @@ class OpenSSL
 		
 		return $lines;
 	}
-	private function getServerX509($altGrpName=null)
+	private function getServerX509($altGrpName=null, $keyType="rsa")
 	{
 		$lines[]	= "[ server_cert ]";
 		$lines[]	= "basicConstraints					= CA:FALSE";
@@ -208,7 +285,7 @@ class OpenSSL
 		$lines[]	= "nsComment						= \"MTM Server Certificate\"";
 		$lines[]	= "subjectKeyIdentifier				= hash";
 		$lines[]	= "authorityKeyIdentifier			= keyid,issuer:always";
-		$lines[]	= "keyUsage							= critical, digitalSignature, keyEncipherment";
+		$lines[]	= "keyUsage							= critical, " . $this->getKeyUsage("server", $keyType);
 		$lines[]	= "extendedKeyUsage					= serverAuth";
 		if ($altGrpName !== null) {
 			$lines[]	= "subjectAltName					= @" . $altGrpName;
@@ -216,7 +293,7 @@ class OpenSSL
 		
 		return $lines;
 	}
-	private function getClientX509($altGrpName=null)
+	private function getClientX509($altGrpName=null, $keyType="rsa")
 	{
 		$lines[]	= "[ client_cert ]";
 		$lines[]	= "basicConstraints					= CA:FALSE";
@@ -224,7 +301,7 @@ class OpenSSL
 		$lines[]	= "nsComment						= \"MTM Client Certificate\"";
 		$lines[]	= "subjectKeyIdentifier				= hash";
 		$lines[]	= "authorityKeyIdentifier			= keyid,issuer";
-		$lines[]	= "keyUsage							= critical, nonRepudiation, digitalSignature, keyEncipherment";
+		$lines[]	= "keyUsage							= critical, " . $this->getKeyUsage("client", $keyType);
 		$lines[]	= "extendedKeyUsage					= clientAuth, emailProtection";
 		if ($altGrpName !== null) {
 			$lines[]	= "subjectAltName					= @" . $altGrpName;
@@ -232,15 +309,15 @@ class OpenSSL
 		
 		return $lines;
 	}
-	private function getServerClientX509($altGrpName=null)
+	private function getServerClientX509($altGrpName=null, $keyType="rsa")
 	{
-		$lines[]	= "[ client_cert ]";
+		$lines[]	= "[ server_client_cert ]";
 		$lines[]	= "basicConstraints					= CA:FALSE";
 		$lines[]	= "nsCertType						= server, client";
 		$lines[]	= "nsComment						= \"MTM Server/Client Certificate\"";
 		$lines[]	= "subjectKeyIdentifier				= hash";
 		$lines[]	= "authorityKeyIdentifier			= keyid,issuer:always";
-		$lines[]	= "keyUsage							= critical, nonRepudiation, digitalSignature, keyEncipherment";
+		$lines[]	= "keyUsage							= critical, " . $this->getKeyUsage("client", $keyType);
 		$lines[]	= "extendedKeyUsage					= serverAuth, clientAuth, emailProtection";
 		if ($altGrpName !== null) {
 			$lines[]	= "subjectAltName					= @" . $altGrpName;
